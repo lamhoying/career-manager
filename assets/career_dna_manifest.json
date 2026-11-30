@@ -1,6 +1,6 @@
 {
   "manifest_version": "2.26.0",
-  "updated": "2026-10-29",
+  "updated": "v2.41.13",
   "purpose": "Career DNA 文件清单的唯一定义源（Single Source of Truth）。init_career_dna.py / completeness_checker.py / validate_career_dna.py 均从此文件读取，禁止在脚本或文档中另行硬编码清单。",
   "write_contract": [
     "career-dna/ 是用户的唯一事实源（SSOT）。任何在 career-dna/ 根目录新增的文件，必须先在本清单登记（filename + name + desc + weight + kind），并提供 assets/templates/career-dna/ 下的同名模板。",
@@ -271,6 +271,21 @@
       "code": "application-track-schema",
       "level": "P2",
       "desc": "投递追踪表三列（v2.39.0：Track 取值域 / Match 0-100 / Outcome 枚举 / 与 01 报告一致；取不到则 skip）"
+    },
+    {
+      "code": "final-shape-contract",
+      "level": "P2",
+      "desc": "投递定稿形态契约（v2.40.2：标题纯姓名 / 两节元数据归并 header / 核心能力 1-3 行 4-6 词 + 工具名附注 ≤2 处（每处仅 1 工具、须 04_skill_graph 有独立条目）；受检 deliverables/02*_final.md，旧代际按日期豁免）"
+    },
+    {
+      "code": "theme-contrast",
+      "level": "P2",
+      "desc": "选定配色的可读性门禁（v2.40.2：正文 on 白底 ≥7 / 强调色 on 白底 ≥4.5 / 白字 on 顶层梯形 ≥7 / 白字 on 底层梯形 ≥4.5 / 灰度可辨 ≥3；受检 resume-outputs/*/deliverables/_render_meta.json 的 theme 字段，无该字段则跳过）"
+    },
+    {
+      "code": "track-subdomain-registry",
+      "level": "P2",
+      "desc": "轨内子域清单注册完整性（v2.41.0：正向 = 已贴赛道标签的快照须在 10_career_tracks/README.md「轨内子域清单」登记过；反向 = 清单登记名须在 role_snapshots 总表且 Track 一致；计数 = 声明子域数 vs 实际列出数；缺文件则跳过。⚠️ 只判注册完整性，不判语义 —— 语义（证据可复用性）仍由 owner 判断）"
     }
   ]
 }

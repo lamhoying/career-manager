@@ -26,6 +26,7 @@ Export Resume Finalization Script (v2.8.1) — HTML 模板驱动架构
 import argparse
 import base64
 import json
+import mimetypes
 import re
 import sys
 import unicodedata
@@ -946,13 +947,178 @@ def extract_css_vars(html_text: str) -> dict:
     return vars_
 
 
+# ══════════════════════════════════════════════════════════════════
+# v2.40.2 · 呈现层配色选择（Step 9.4b）—— 主色派生 + 可读性门禁
+# ──────────────────────────────────────────────────────────────────
+# 背景：`--theme` 只能覆盖 3 个 CSS 变量（accent / accent-dark / line），
+# 换主色后 header 梯形 / 底块 / 描边仍是模板蓝 ⇒ 半换色。本模块提供
+# 「1 个主色 → 11 个调色板变量」的**确定性派生** + WCAG 门禁。
+# 纪律：默认路径**不派生**（`--theme` 手调值原样保留 ⇒ 观感零回归）；
+#       派生只用于 `--theme-hex`（品牌色）与 `--theme-preset`（行业氛围色）。
+# ══════════════════════════════════════════════════════════════════
+
+# 行业氛围色预设（每赛道给 2 个候选；主色经同一派生器 → 门禁必然达标）
+THEME_PRESETS = {
+    "indigo": "#4F46E5",   # 靛蓝紫 · 沉稳科技向
+    "teal":   "#0E7490",   # 青蓝 · 通用技术向
+    "forest": "#2E7D32",   # 墨绿 · 稳健交付向
+    "amber":  "#B45309",   # 琥珀棕 · 治理向
+    "slate":  "#334155",   # 石板灰蓝 · 平台数据向
+}
+
+# 调色板 11 变量（palette.css 唯一定义源；此处仅覆盖用）
+THEME_VARS = [
+    "--accent", "--accent-rgb", "--accent-dark", "--line", "--block-bg", "--text",
+    "--header-text-color", "--header-tag-color", "--shape-base-color",
+    "--shape-top-color", "--shape-wave-line",
+]
+
+# 键名映射：旧手调 theme 用 `accent_dark` 这类短名；派生 palette 直接用 CSS 变量名
+_THEME_KEYMAP = {
+    "accent": "--accent", "accent-rgb": "--accent-rgb", "accent_dark": "--accent-dark",
+    "line": "--line", "block-bg": "--block-bg", "block_bg": "--block-bg", "text": "--text",
+    "header-text-color": "--header-text-color", "header-tag-color": "--header-tag-color",
+    "shape-base-color": "--shape-base-color", "shape-top-color": "--shape-top-color",
+    "shape-wave-line": "--shape-wave-line",
+}
+
+# 可读性门禁（WCAG）：(标签, 计算, 阈值, 说明)
+THEME_GATES = [
+    ("text-on-white", "正文 on 白底", 7.0, "正文恒近黑，须留打印余量"),
+    ("accent-on-white", "强调色 on 白底", 4.5, "日期 / 公司行 / 标签等小字号"),
+    ("white-on-shape-top", "白字 on 顶层梯形", 7.0, "header 姓名与信息行实际承载层"),
+    ("white-on-shape-base", "白字 on 底层梯形", 4.5, "底层露边（无字），保底"),
+    ("gray-print", "灰度可辨（强调色 vs 纸白）", 3.0, "HR 多黑白打印"),
+]
+
+
+def _hex2rgb(h):
+    h = h.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb2hex(rgb):
+    return "#" + "".join(f"{max(0, min(255, int(round(c)))):02X}" for c in rgb)
+
+
+def _rgb2hsl(rgb):
+    import colorsys
+    r, g, b = [c / 255 for c in rgb]
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    return h * 360, s, l
+
+
+def _hsl2rgb(h, s, l):
+    import colorsys
+    r, g, b = colorsys.hls_to_rgb((h % 360) / 360, l, s)
+    return (r * 255, g * 255, b * 255)
+
+
+def _rel_lum(rgb):
+    def f(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (f(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast(c1, c2):
+    a, b = _rel_lum(c1), _rel_lum(c2)
+    hi, lo = max(a, b), min(a, b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def derive_theme_palette(main_hex):
+    """1 个主色 → 11 变量调色板（确定性派生 + 饱和度兜底）。
+
+    返回 (palette: dict, notes: list[str])。notes 记录**为满足门禁而做的调整**，
+    必须随产物落盘并告知 owner（不静默改）。
+    """
+    notes = []
+    h, s, _l = _rgb2hsl(_hex2rgb(main_hex))
+    s = max(0.30, min(0.85, s))
+    # accent：取「最亮且白底对比 ≥4.5」的 L
+    acc_l = None
+    for cand in [x / 100 for x in range(62, 19, -1)]:
+        if _contrast(_hsl2rgb(h, s, cand), (255, 255, 255)) >= 4.5:
+            acc_l = cand
+            break
+    if acc_l is None:                      # 饱和度过高 → 逐级降饱和
+        for s2 in (0.70, 0.55, 0.45, 0.35, 0.30):
+            for cand in [x / 100 for x in range(62, 19, -1)]:
+                if _contrast(_hsl2rgb(h, s2, cand), (255, 255, 255)) >= 4.5:
+                    s, acc_l = s2, cand
+                    notes.append(f"品牌色饱和度过高 → 饱和度降至 {int(s2 * 100)}% 以满足白底对比度")
+                    break
+            if acc_l is not None:
+                break
+    if acc_l is None:
+        acc_l, notes = 0.30, notes + ["饱和度与明度均受限 → 强制取 L=30%"]
+
+    accent = _hsl2rgb(h, s, acc_l)
+    accent_dark = _hsl2rgb(h, s, max(0.12, acc_l - 0.16))
+    shape_base = _hsl2rgb(h, max(0.0, s - 0.06), min(0.62, acc_l + 0.06))
+    if _contrast((255, 255, 255), shape_base) < 4.5:   # 白字不足 → 加深
+        for cand in [min(0.62, acc_l + 0.06) - x / 100 for x in range(1, 30)]:
+            sb = _hsl2rgb(h, max(0.0, s - 0.06), cand)
+            if _contrast((255, 255, 255), sb) >= 4.5:
+                shape_base = sb
+                notes.append("底层梯形加深（白字对比度不足 4.5）")
+                break
+    palette = {
+        "--accent": _rgb2hex(accent),
+        "--accent-rgb": ", ".join(str(int(round(c))) for c in accent),
+        "--accent-dark": _rgb2hex(accent_dark),
+        "--line": _rgb2hex(_hsl2rgb(h, max(0.0, s - 0.30), min(0.96, acc_l + 0.30))),
+        "--block-bg": _rgb2hex(_hsl2rgb(h, max(0.0, s - 0.38), min(0.95, acc_l + 0.24))),
+        "--text": "#1A1A1A",
+        "--header-text-color": "#FFFFFF",
+        "--header-tag-color": "#FFFFFF",
+        "--shape-base-color": _rgb2hex(shape_base),
+        "--shape-top-color": _rgb2hex(accent_dark),
+        "--shape-wave-line": _rgb2hex(_hsl2rgb(h, max(0.0, s - 0.40), min(0.96, acc_l + 0.34))),
+    }
+    return palette, notes
+
+
+def theme_contrast_report(palette):
+    """按 THEME_GATES 计算实际对比度 → [(code, label, value, threshold, ok)]。"""
+    accent = _hex2rgb(palette["--accent"])
+    top = _hex2rgb(palette["--shape-top-color"])
+    base = _hex2rgb(palette["--shape-base-color"])
+    text = _hex2rgb(palette["--text"])
+    white = (255, 255, 255)
+    vals = {
+        "text-on-white": _contrast(text, white),
+        "accent-on-white": _contrast(accent, white),
+        "white-on-shape-top": _contrast(white, top),
+        "white-on-shape-base": _contrast(white, base),
+        "gray-print": _contrast(accent, white),
+    }
+    return [(code, label, round(vals[code], 2), thr, vals[code] >= thr)
+            for code, label, thr, _ in THEME_GATES]
+
+
 def apply_theme_override(html_text: str, theme: dict) -> str:
-    """--theme 覆盖模板 CSS 变量（Track 联动快速换色）。"""
+    """--theme / --theme-hex / --theme-preset 覆盖模板 CSS 变量。
+
+    v2.40.2：泛化为**按 key 覆盖**（旧手调 theme 只有 4 键 ⇒ 只覆盖其存在的键；
+    派生 palette 有 11 键 ⇒ 一次覆盖全部）。`--accent-rgb` 的值形如 `<R>, <G>, <B>`
+    （**无 # 前缀**）⇒ 原样写入，不加 `#`。
+    """
     def repl(m):
         body = m.group(1)
-        body = re.sub(r"--accent:\s*[^;]+;", f"--accent: #{theme['accent']};", body)
-        body = re.sub(r"--accent-dark:\s*[^;]+;", f"--accent-dark: #{theme['accent_dark']};", body)
-        body = re.sub(r"--line:\s*[^;]+;", f"--line: #{theme['line']};", body)
+        for key, val in theme.items():
+            css_var = key if str(key).startswith("--") else _THEME_KEYMAP.get(key)
+            if not css_var:
+                continue
+            text = str(val)
+            if not (text.startswith("#") or "," in text):
+                text = "#" + text          # 旧手调 theme 的值无 # 前缀，需补
+            body = re.sub(rf"{re.escape(css_var)}:\s*[^;]+;",
+                          f"{css_var}: {text};", body)
         return ":root{" + body + "}"
     return re.sub(r":root\s*\{([^}]*)\}", repl, html_text)
 
@@ -1153,6 +1319,22 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
     header_shapes = [s.strip() for s in cv("--header-shapes", "").split(",") if s.strip()]  # v2.8.4 多形状层名
     hbh_raw = cv("--header-bg-height", "auto").strip()
     header_bg_height = None if hbh_raw.lower() == "auto" else cv_px("--header-bg-height", 105)  # None=auto 跟随照片高度
+    # v2.41.0 底部浅色装饰条厚 strip_h = 底层(align:bottom)声明高 − 顶层(align:top)声明高
+    #   （模板：108pt − 97pt = 11pt；实测 PDF 浅色条厚 11pt ✅ 吻合）
+    #   ⚠️ 只在**显式 pt 声明**时成立（auto 高度层无固定值 ⇒ strip = 0）。
+    _strip_h = 0.0
+    if header_shapes:
+        _bot = max((cv_px(f"--shape-{nm}-height", 0)
+                     for nm in header_shapes
+                     if cv(f"--shape-{nm}-align", "bottom").strip().lower() != "top"
+                     and cv(f"--shape-{nm}-height", "auto").strip().lower() != "auto"),
+                    default=0.0)
+        _top = max((cv_px(f"--shape-{nm}-height", 0)
+                     for nm in header_shapes
+                     if cv(f"--shape-{nm}-align", "bottom").strip().lower() == "top"
+                     and cv(f"--shape-{nm}-height", "auto").strip().lower() != "auto"),
+                    default=0.0)
+        _strip_h = max(0.0, _bot - _top)
     header_bg_stroke = cv("--header-bg-stroke", "").strip() or None  # 主形状描边色（空=无描边）
     wave_amp = cv_px("--shape-wave-amplitude", 10)
     wave_seg = max(int(float(cv("--shape-wave-segments", "40"))), 8)
@@ -1163,6 +1345,21 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
     deco_stripe_angle = float(cv("--deco-stripe-angle", "45").rstrip("deg"))
     deco_stripe_alpha = float(cv("--deco-stripe-alpha", "0.22"))
     photo_h_pt = None  # auto 高度时记录照片实际渲染高度
+    # v2.41.0 header 区域高随内容自适应 ——
+    #   旧实现：区域高 = **声明值**（--header-bg-height，模板 108pt）固定 ⇒ header 内容
+    #   （姓名 + 意向 + 信息行）高于声明值时**白字溢出到白底**（不可读）。
+    #   实测层次（PDF，y 向下）：区域 108pt = 顶层深色 #1A3A6E（align:top，97pt，**白字承载层**）
+    #   + 底层浅色 #4A7BC2 露出底部 11pt 装饰条。
+    #   ⇒ 白字必须落在**顶层深色层**内（实测现有包最小余量 +3.8pt ⇒ 侥幸安全，非结构性安全）。
+    #   新模型（三个量）：
+    #     · content_h —— header 表格实测高（story 构建期测量）
+    #     · region_h  —— 有效区域高 = max(声明值, content_h + 2)
+    #     · strip_h   —— 底部浅色装饰条厚 = 底层声明高 − 顶层声明高（模板 11pt，恒定）
+    #   形状层分配：底层(align:bottom) = region_h（铺满）；顶层(align:top) = region_h − strip_h
+    #   ⇒ 内容增高时**深色承载层同步增高**，白字永不落浅色条；strip 厚度恒定（视觉不变）。
+    #   ⚠️ content_h ≤ 声明值时 region_h 不变 ⇒ 像素级零回归。
+    header_content_h = 0.0   # header 表格实测高（story 构建期测量）
+    _shape_state = {"content_h": 0.0, "region_h": 0.0, "strip_h": 0.0}
 
     # ---- 合册版式开关（刀 B）----
     # 简历模板**不声明** --cover-page / --footer ⇒ 默认 same / none ⇒ 简历零变化
@@ -1203,10 +1400,23 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
         typ = cv(f"--shape-{name}-type", "trapezoid").strip()
         color = cv(f"--shape-{name}-color", "#1A3A6E").strip()
         h_raw = cv(f"--shape-{name}-height", "auto").strip()
-        height = h if h_raw.lower() == "auto" else cv_px(f"--shape-{name}-height", h)
         ox = cv_px(f"--shape-{name}-offset-x", 0)
         oy = cv_px(f"--shape-{name}-offset-y", 0)
         align = cv(f"--shape-{name}-align", "bottom").strip().lower()
+        # v2.41.0 形状层高度分配（region_h = 有效区域高，strip_h = 底部装饰条厚）：
+        #   · align:top（顶层，**白字承载层**） → 高 = region_h − strip_h
+        #     ⇒ 内容增高时深色层同步增高 ⇒ 白字永不落浅色条；strip 厚度恒定（视觉不变）。
+        #   · align:bottom（底层）→ **保持声明高不变**（梯形几何不变；其上由深色层覆盖）。
+        # ⚠️ region_h 未变（content_h + 4 ≤ 声明值）时，顶层高 = 声明值 ⇒ 像素级零回归。
+        _reg = _shape_state.get("region_h", 0.0)
+        _strip = _shape_state.get("strip_h", 0.0)
+        _decl = cv_px(f"--shape-{name}-height", h)
+        if h_raw.lower() == "auto":
+            height = h
+        elif align == "top" and _reg > 0:
+            height = max(_decl, _reg - _strip)
+        else:
+            height = _decl
         if align == "top":
             oy = h - height  # v2.8.7: top 对齐=层顶边贴区域顶（自动计算，忽略 offset-y）
         sx, sy, sh = x + ox, y + oy, height
@@ -1329,6 +1539,23 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
                 hh = hh + header_pad_top + photo_margin_top + header_pad_bottom  # 背景完整包裹照片
             else:
                 hh = header_bg_height
+            # v2.41.0：区域高随 header 内容自适应 ——
+            #   层次（PDF，y 向下）：区域 = 顶层深色 #1A3A6E（align:top，**白字承载层**）
+            #   + 底层浅色 #4A7BC2 露出底部 strip_h 装饰条。内容自**区域顶**向下生长。
+            #   约束：① content_h ≤ region_h（内容不溢出区域）
+            #         ② 顶层深色层高 ≥ content_h − pad_bottom（白字不落浅色条）
+            #   解：region_h = max(声明值, content_h + strip_h)；
+            #      顶层深色层高 = region_h − strip_h ⇒ 内容增高时深色层同步增高。
+            #   ⚠️ content_h + strip_h ≤ 声明值时 region_h 不变 ⇒ 像素级零回归。
+            _decl_region = hh
+            if header_content_h:
+                _need = header_content_h + _strip_h
+                if _need > hh:
+                    hh = _need
+            _shape_state["content_h"] = header_content_h
+            _shape_state["region_h"] = hh
+            _shape_state["strip_h"] = _strip_h
+            _shape_state["decl_region"] = _decl_region
             hx = ms * mm
             hy = H_ - mt * mm - hh
             hw = W_ - 2 * ms * mm
@@ -1822,8 +2049,36 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
                     elif "intent" in sp.cls():
                         intent_text = sp.text
                 if name_text or intent_text:
-                    html = f'<font size="{int(title_size)}"><b>{name_text}</b></font>&nbsp;&nbsp;&nbsp;&nbsp;<font size="{int(intent_size)}">{intent_text}</font>'
-                    left_flows.append(Paragraph(html, s_intent))
+                    # v2.41.1：姓名【左】/ 求职意向【右对齐】同一行（原实现为同行内联靠左：
+                    # 意向一长就折行贴左边，且与信息网格争宽，版面显乱）。
+                    # 单行硬约束：超宽先等比缩字号（下限 0.75×），仍超宽才退回折行。
+                    from reportlab.lib.enums import TA_RIGHT as _TA_RIGHT
+                    from reportlab.pdfbase.pdfmetrics import stringWidth as _sw
+                    _col_w = page_w_cm - photo_w_cm - header_pad_right * 0.0353        # 左列可用宽（cm）
+                    _avail = _col_w * cm - header_pad_left - 8                          # 减内边距 + 呼吸位（pt）
+                    _name_px = _sw(name_text, bold_font, title_size) if name_text else 0.0
+                    _gap_pt = 14.0
+                    _intent_avail = max(_avail - _name_px - _gap_pt, 24.0)
+                    _isize = float(intent_size)
+                    while (_isize > intent_size * 0.75 + 0.01
+                           and _sw(intent_text or "", "CN", _isize) > _intent_avail):
+                        _isize -= 0.25
+                    _s_intent_r = ParagraphStyle("intentR", parent=s_intent, alignment=_TA_RIGHT,
+                                                 fontSize=_isize, leading=_isize * 1.3)
+                    # 基线对齐：reportlab 单行段落按 **ascent** 落基线（非 leading）⇒
+                    # 意向右对齐时需补 (姓名 ascent − 意向 ascent) 的上内边距，否则视觉上「浮高」。
+                    from reportlab.pdfbase.pdfmetrics import getAscentDescent as _gad
+                    _top_pad = max(_gad("CN", title_size)[0] - _gad("CN", _isize)[0], 0.0)
+                    _name_flow = Paragraph(name_text, s_name) if name_text else Spacer(1, 1)
+                    _intent_flow = Paragraph(intent_text, _s_intent_r) if intent_text else Spacer(1, 1)
+                    left_flows.append(Table([[_name_flow, _intent_flow]],
+                                            colWidths=[_name_px + _gap_pt, _intent_avail],
+                                            style=[("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                                   ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                                   ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                                   ("TOPPADDING", (0, 0), (0, 0), 0),
+                                                   ("TOPPADDING", (1, 0), (1, 0), _top_pad),
+                                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
                 contact = left.find_first("div") if left else None
                 rows = []
                 if contact:
@@ -1846,7 +2101,7 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
                                   - header_pad_left * 0.0353 - photo_gap * 0.0353) / 2  # 信息列宽（cm）
                     left_flows.append(Table(pair, colWidths=[max(info_col_w, 3.0) * cm] * 2,
                                             style=[("LEFTPADDING", (0, 0), (-1, -1), 0),
-                                                   ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+                                                   ("RIGHTPADDING", (0, 0), (-1, -1), 6),  # v2.40.2 本地修订：放宽信息列可用宽度，减少长文本折行
                                                    ("TOPPADDING", (0, 0), (-1, -1), info_line_gap / 2),
                                                    ("BOTTOMPADDING", (0, 0), (-1, -1), info_line_gap / 2)]))
                 # 照片
@@ -1885,15 +2140,28 @@ def html_to_pdf(html_text: str, out_path: Path, profile: str = "resume", _total:
                                    colWidths=[col_left * cm, photo_w_cm * cm],
                                    style=header_style)
                 story.append(header_tbl)
+                # v2.41.0：实测 header 内容高 → 供 draw_background 决定有效区域高。
+                # ⚠️ 必须在 build 之前完成（draw_background 是 build 期的页面回调）——
+                #    header_tbl.wrap() 是 reportlab 的**纯测量**调用，不消耗 flowable。
+                try:
+                    _bw, _bh = header_tbl.wrap(page_w_cm * cm, 10 ** 6)
+                    header_content_h = float(_bh)
+                except Exception:
+                    header_content_h = 0.0
                 # v2.36.0 header↔首节重叠修复：背景块（shape / image）按**固定**
                 # --header-bg-height 绘制，其高度常大于表格实测高度 ⇒ 背景"多出来的那段"
                 # 会把紧随其后的节标题压住（实测：节标题叠在蓝底边上）。
                 # 修法：补「背景高 − 表格高」的差额；两者一致时退回原 6pt，不影响既有版式。
+                # v2.41.0：差额按**有效区域高**算（= 声明下限 vs 内容实测取大）。
+                # ⚠️ 测量失败（header_content_h = 0）⇒ 退回原 6pt（与旧实现异常分支一致）。
+                # ⚠️ 后缀：`_post_gap` 是「区域底 → 首节标题」的净空。
+                #   区域底 = 区域顶 + region_h；内容底 = 区域顶 + content_h；
+                #   ⇒ 净空 = region_h − content_h（region_h 恒 ≥ content_h ⇒ 非负）。
                 _post_gap = 6.0
-                if header_bg_height:
+                if header_bg_height and header_content_h:
                     try:
-                        _bw, _bh = header_tbl.wrap(page_w_cm * cm, 10 ** 6)
-                        _post_gap = max(6.0, float(header_bg_height) - float(_bh) + 6.0)
+                        _eff_h = max(float(header_bg_height), header_content_h + _strip_h)
+                        _post_gap = max(6.0, _eff_h - header_content_h + 6.0)
                     except Exception:
                         _post_gap = 6.0
                 story.append(Spacer(1, _post_gap))  # header 与首节间距（差额补偿后）
@@ -2465,15 +2733,24 @@ def html_to_docx(html_text: str, out_path: Path, profile: str = "resume"):
             if node.tag == "div" and "header" in node.cls():
                 # 找 .header-left（跳过 shape-layer 等装饰 div）
                 left = next((c for c in node.children if c.tag == "div" and "header-left" in c.cls()), None)
-                # 姓名 + 意向（同段）
+                # 姓名 + 意向（同段 · 意向靠右：v2.41.1 起用右制表位，替代原「两枚全角空格」）
                 p = doc.add_paragraph()
-                spans = left.find_all("span") if left else []
-                for sp in spans:
-                    if "name" in sp.cls():
-                        _fill_rich(p, rich_text(sp), size=title_size, color=header_text_color)
-                    elif "intent" in sp.cls():
+                _spans = left.find_all("span") if left else []
+                _name_sp = next((sp for sp in _spans if "name" in sp.cls()), None)
+                _intent_sp = next((sp for sp in _spans if "intent" in sp.cls()), None)
+                if _name_sp is not None:
+                    _fill_rich(p, rich_text(_name_sp), size=title_size, color=header_text_color)
+                if _intent_sp is not None:
+                    try:
+                        from docx.enum.text import WD_TAB_ALIGNMENT
+                        _tw = (doc.sections[0].page_width - doc.sections[0].left_margin
+                               - doc.sections[0].right_margin - Cm(photo_w_cm) - Cm(0.4))
+                        p.paragraph_format.tab_stops.add_tab_stop(_tw, WD_TAB_ALIGNMENT.RIGHT)
+                        p.add_run("\t")
+                    except Exception:
+                        # 兜底：退回旧行为（全角空格），不含任何版式失败
                         _set_font(p.add_run("　　"), "微软雅黑", intent_size, False, header_text_color)
-                        _fill_rich(p, rich_text(sp), size=intent_size, color=header_text_color)
+                    _fill_rich(p, rich_text(_intent_sp), size=intent_size, color=header_text_color)
                 # 2×2 信息
                 contact = left.find_first("div") if left else None
                 if contact:
@@ -2570,16 +2847,33 @@ def html_to_docx(html_text: str, out_path: Path, profile: str = "resume"):
 # ---------- 入口 ----------
 
 def _embed_photo_as_data_uri(html_text: str) -> str:
-    """把 img src 本地路径替换为 data URI（供 HTML 预览直接显示）。"""
+    """把 img src 本地路径替换为 data URI（供 HTML 预览直接显示）。
+
+    v2.40.1 补：未配置证件照时 `{{证件照}}` 会渲染成 `src=""`，
+    浏览器显示破图图标 ⇒ 先移除空 src 的 img 标签（无照片 = 不占位）。
+
+    v2.40.2 修：① 正则兼容带属性的 img（class 等）；② MIME 由扩展名推断。
+    """
+    html_text = re.sub(r'<img[^>]*\bsrc\s*=\s*""[^>]*>', "", html_text)
+    html_text = re.sub(r"<img[^>]*\bsrc\s*=\s*''[^>]*>", "", html_text)
+
     def repl(src):
         if src and Path(src).exists():
             try:
                 b64 = base64.b64encode(Path(src).read_bytes()).decode()
-                return f"data:image/jpeg;base64,{b64}"
+                mime = mimetypes.guess_type(src)[0] or "image/jpeg"
+                return f"data:{mime};base64,{b64}"
             except Exception:
                 return src
         return src
-    return re.sub(r'<img src="([^"]+)"', lambda m: f'<img src="{repl(m.group(1))}"', html_text)
+    # v2.40.2：允许 <img> 带任意属性与任意属性顺序（原正则只认 <img src="…">，
+    # 模板实为 <img class="photo" src="…"> ⇒ data URI 替换从未命中，HTML 会残留本地绝对路径）。
+    # MIME 按扩展名推断，不再写死 image/jpeg（PNG 证件照会得到错误 MIME）。
+    return re.sub(
+        r'(<img\b[^>]*?\bsrc\s*=\s*")([^"]+)(")',
+        lambda m: m.group(1) + repl(m.group(2)) + m.group(3),
+        html_text,
+    )
 
 
 _SCRIPT_BLOCK_RE = re.compile(r"<script.*?</script>", re.DOTALL)
@@ -2858,6 +3152,10 @@ def main():
                          "传路径 ⇒ 用指定文件；传 none ⇒ 禁用注入（保留占位符，用于脱敏演示）。"
                          "注入在内存完成，源 md 不被修改（永久保留占位符）")
     ap.add_argument("--theme", default=None, help="配色覆盖（可选，覆盖模板 CSS 变量）")
+    ap.add_argument("--theme-hex", default=None,
+                    help="自定义主色（#RRGGBB）→ 派生 11 变量调色板 + 可读性门禁（v2.40.2）")
+    ap.add_argument("--theme-preset", default=None, choices=sorted(THEME_PRESETS),
+                    help="行业氛围色预设（主色派生 · v2.40.2）：" + " / ".join(sorted(THEME_PRESETS)))
     ap.add_argument("--png-width", type=int, default=1160,
                     help="PNG 目标宽度 px（默认 1160 = Boss 消息卡片建议宽；1740 = 1.5×）")
     ap.add_argument("--auto-fit", dest="auto_fit", action="store_true", default=True,
@@ -2870,6 +3168,12 @@ def main():
     ap.add_argument("--fit-max-pages", type=int, default=2, help="auto-fit 页数上限（默认 2）")
     ap.add_argument("--fit-entry-max", type=int, default=14, help="auto-fit 条目间距上限 px（默认 14）")
     args = ap.parse_args()
+
+    # 配色来源互斥（v2.40.2）：三种入口只选一个 —— 手调 3 变量 / 派生主色 / 行业预设
+    _theme_srcs = [n for n, v in (("--theme", args.theme), ("--theme-hex", args.theme_hex),
+                                  ("--theme-preset", args.theme_preset)) if v]
+    if len(_theme_srcs) > 1:
+        ap.error(f"配色来源互斥：{'、'.join(_theme_srcs)} 只可选一个")
 
     in_path = Path(args.input)
 
@@ -2990,13 +3294,18 @@ def main():
                          f"L{W_pt + ox},{height + oy} L{ox},{height + oy} Z")
                 else:  # square / rounded（预览端直角近似）
                     d = f"M{ox},{oy} L{W_pt + ox},{oy} L{W_pt + ox},{height + oy} L{ox},{height + oy} Z"
-                data["header_shape_layers"].append({"path": d, "color": color,
+                # v2.40.2：颜色写 **CSS 变量引用**（带 fallback）⇒ 主题覆盖后形状层自动跟随。
+                # 旧写法写字面 hex ⇒ 换主色时 header 形状层仍是模板蓝（半换色，且**截图才看得出来**）。
+                _css_ref = f"var(--shape-{nm}-color, {color})"
+                data["header_shape_layers"].append({"path": d, "color": _css_ref,
                                                      "viewbox": f"0 0 {W_pt} {H_pt}"})
         else:
             # 旧单形状模式（--header-shape）
             main = [s for s in _bgv("--header-shape", "rounded").split(",") if s.strip()]
             m0 = main[0] if main else "rounded"
             color = _bgv("--header-bg-value", "#EAF2FA")
+            # v2.40.2：同上 —— 走 CSS 变量引用（`--header-bg-value` 本就是 `var(--block-bg)`）
+            color = f"var(--block-bg, {color})"
             if m0 == "wave":
                 data["header_shape_layers"].append({
                     "path": "M0,0 H680 V78 Q650,62 620,78 T560,78 T500,78 T440,78 T380,78 "
@@ -3024,9 +3333,34 @@ def main():
     # 剥离浏览器预览 script 块（仅用于 v1 模板预览，不进渲染）
     tpl_text = _strip_preview_scripts(tpl_text)
     html = mini_render(tpl_text, data)
-    if args.theme:
+    theme_meta = None
+    if args.theme_hex and args.theme_preset:
+        print("❌ `--theme-hex` 与 `--theme-preset` 互斥（只选一个自定义主色来源）")
+        return 2
+    if args.theme_hex and args.theme:
+        print("❌ `--theme-hex` 与 `--theme` 互斥（前者派生全部 11 变量，后者手调 3 变量）")
+        return 2
+    if args.theme_preset and args.theme:
+        print("❌ `--theme-preset` 与 `--theme` 互斥")
+        return 2
+    if args.theme_hex:
+        _pal, _notes = derive_theme_palette(args.theme_hex)
+        html = apply_theme_override(html, _pal)
+        theme_meta = {"source": "hex", "main": args.theme_hex.upper(), "palette": _pal,
+                      "notes": _notes,
+                      "contrast": [{"code": c, "label": lb, "value": v, "threshold": th, "ok": ok}
+                                   for c, lb, v, th, ok in theme_contrast_report(_pal)]}
+    elif args.theme_preset:
+        _main = THEME_PRESETS[args.theme_preset]
+        _pal, _notes = derive_theme_palette(_main)
+        html = apply_theme_override(html, _pal)
+        theme_meta = {"source": "preset", "name": args.theme_preset, "main": _main,
+                      "palette": _pal, "notes": _notes,
+                      "contrast": [{"code": c, "label": lb, "value": v, "threshold": th, "ok": ok}
+                                   for c, lb, v, th, ok in theme_contrast_report(_pal)]}
+    elif args.theme:
         from importlib import import_module
-        # 复用本文件的 THEMES（内联简单映射，避免循环依赖）
+        # 复用本文件的 THEMES（内联简单映射，避免循环依赖）—— 手调 3 变量，**不派生**（观感零回归）
         THEMES = {
             "blue": {"accent": "1564BF", "accent_dark": "003B8E", "line": "D9E2F0", "text": "1A1A1A"},
             "green": {"accent": "2E7D32", "accent_dark": "1B5E20", "line": "C8E6C9", "text": "1A1A1A"},
@@ -3035,6 +3369,12 @@ def main():
         }
         if args.theme in THEMES:
             html = apply_theme_override(html, THEMES[args.theme])
+            theme_meta = {"source": "legacy", "name": args.theme,
+                          "palette": {k: v for k, v in THEMES[args.theme].items()},
+                          "notes": ["手调主题（未派生）· 仅覆盖 3 个变量"],
+                          "contrast": []}
+        else:
+            print(f"⚠️ 未知主题 `{args.theme}`（可选：{'/'.join(THEMES)}）⇒ 沿用模板默认配色")
 
     out_dir = in_path.parent
     stem = in_path.stem
@@ -3125,9 +3465,21 @@ def main():
                 except ImportError as e:
                     print(f"❌ PNG 需要 pypdfium2（Apache-2.0）+ Pillow：{e}")
 
-    if fit_meta:
+    if fit_meta or theme_meta:
+        _rmeta = dict(fit_meta or {})
+        if theme_meta:
+            _rmeta["theme"] = theme_meta
+            _bad = [c["label"] for c in theme_meta.get("contrast", []) if not c["ok"]]
+            _nt = theme_meta.get("notes") or []
+            for _n in _nt:
+                print(f"⚠️ 配色调整：{_n}")
+            if _bad:
+                print(f"❌ 配色可读性未达标：{'、'.join(_bad)} ⇒ 请调整主色")
+            else:
+                print(f"✅ 配色可读性 5/5 通过 · 主色 {theme_meta.get('main', '—')}"
+                      + (f"（{theme_meta.get('name')}）" if theme_meta.get("name") else ""))
         (out_dir / "_render_meta.json").write_text(
-            json.dumps(fit_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(_rmeta, ensure_ascii=False, indent=2), encoding="utf-8")
         results.append(out_dir / "_render_meta.json")
 
     if not results:

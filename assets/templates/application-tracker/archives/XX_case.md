@@ -19,7 +19,7 @@
 
 ## Timeline
 
-- {YYYY-MM-DD} Applied
+- {YYYY-MM-DD} Greeted（只发消息 / 未投简历）or Applied（已投简历）
 - {YYYY-MM-DD} Viewed / Screened
 - {YYYY-MM-DD} HR Interview
 - {YYYY-MM-DD} Business Interview

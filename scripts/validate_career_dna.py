@@ -1076,6 +1076,308 @@ def _source_literal(path: Path, name: str):
     return None
 
 
+# ---- P2: 投递定稿形态契约（final-shape-contract · v2.40.2） ----
+# 真源 = mode_d Step 9.5「L3 投递形态收敛」。working / final 两层契约不可混用；
+# 此前产物侧只扫 {JD}/*.md（working 恒合规）⇒ deliverables/ 的 final 形态零校验，
+# 曾连续 3 包把 working 的 8 节 / 标题定位 / 长核心能力带进投递版仍静默通过。
+FINAL_SHAPE_GATE_FROM = "20261109"          # 旧代际豁免；豁免面只允许收缩
+_FINAL_META_SECTIONS = ("基本信息", "求职意向")
+# v2.41.0 技能节数字复述（短语级）——
+#   问题：`k105` 的受检对是「项目经历 × 工作经历」且用**整条相似度 ≥ 0.60**
+#   ⇒ ① 技能节根本不在受检对里；② 「N+ 单位」这类**短语级同值**在整条
+#   相似度下必然 < 0.60 ⇒ 照漏。`final-shape-contract` 原只查核心能力节 ⇒ 同样不覆盖。
+#   判据（短语级集合比对，比整条相似度贴合）：
+#     · 比对对象 = 技能节 × 工作经历（同值即「复述」）
+#     · 只看**成果指标型**数字：数值 ≥ 10 或带 `+` / `%`
+#       ⇒ 排除「3 个」「2 类」这类小数字在不同节**偶然同值**（实测语料 0 例偶合）
+#     · 年份形态（19xx / 20xx）不计入（证书名 / 时间区间）
+#   实测（9 个受检包）：命中 3 处，**全部为真复述**，零偶合。
+_SKILL_SEC_NAMES = ("技能与认证", "技能", "技术栈", "工具与技能")
+_SKILL_NUM_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(\+?)\s*(%|％|万|亿|条|次|人|项|倍|家|年|个|台|单|模块|款|支|套|类|种|份|轮|期|组|人天|人月|天|周|月)")
+_SKILL_YEAR_RE = re.compile(r"^(?:19|20)\d{2}(?:\.\d{1,2})?$")
+
+
+def _skill_number_phrases(body: str):
+    """抽取「成果指标型」数字短语（已归一：去空格 / 去括注 / 统一 + 号）。"""
+    out = []
+    for num, plus, unit in _SKILL_NUM_RE.findall(body):
+        try:
+            f = float(num)
+        except ValueError:
+            continue
+        if not (f >= 10 or plus or unit in ("%", "％")):
+            continue                       # 小数字 = 偶合风险 ⇒ 不判
+        v = re.sub(r"\s+", "", f"{num}{plus}{unit}")
+        if _SKILL_YEAR_RE.match(v):
+            continue                       # 年份 / 证书名 ⇒ 不算复述
+        out.append(v)
+    return out
+_FINAL_REQUIRED_SECTIONS = ("职业定位", "核心能力", "工作经历", "教育背景")
+
+
+def _final_shape_findings(base):
+    """扫描 resume-outputs/{JD}/deliverables/02*_final.md 的投递形态，返回 findings。"""
+    out_root = base.parent / "resume-outputs"
+    if not out_root.is_dir():
+        return []
+    bad = []
+    for jd in sorted(q for q in out_root.iterdir() if q.is_dir()):
+        date = jd.name[:8]
+        if not date.isdigit() or date < FINAL_SHAPE_GATE_FROM:
+            continue
+        for f in sorted((jd / "deliverables").glob("02*_final.md")):
+            try:
+                text = f.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            lines = text.splitlines()
+            reasons = []
+            title = lines[0] if lines else ""
+            if not re.fullmatch(r"#\s*\[姓名\]\s*", title):
+                reasons.append("首行须为 `# [姓名]`（禁岗位 / 方向定位短语）")
+            h2 = re.findall(r"^##\s+(.+?)\s*$", text, re.M)
+            for sec in _FINAL_META_SECTIONS:
+                if sec in h2:
+                    reasons.append(f"## {sec} 应归并进 header 引用块")
+            for sec in _FINAL_REQUIRED_SECTIONS:
+                if sec not in h2:
+                    reasons.append(f"缺必备节 ## {sec}")
+            quotes = [l for l in lines if l.startswith(">")]
+            if len(quotes) < 2 or not any("求职意向" in q for q in quotes):
+                reasons.append("header 引用块缺意向行 / 联系方式行")
+            m = re.search(r"^##\s+核心能力\s*$([\s\S]*?)(?=^##\s|\Z)", text, re.M)
+            cap = m.group(1).strip() if m else ""
+            nonempty = [l for l in cap.splitlines() if l.strip()]
+            if len(nonempty) > 3:
+                reasons.append(f"核心能力 {len(nonempty)} 行（允许 1-3 行）")
+            if len(cap) > 200:
+                reasons.append(f"核心能力 {len(cap)} 字（>200，疑似夹带证据 / 推理层）")
+            if re.search(r"^\s*-\s|^\s*\*\*[^*]+\*\*\s*[：:]", cap, re.M):
+                reasons.append("核心能力含 bullet / 「能力名：」展开式")
+            if re.search(r"\d+\+?\s*[%％]|\d+\+?\s*(?:万|亿|条|次|人|项|倍|家|年|个|台|单)", cap):
+                reasons.append("核心能力夹带量化证据（数字 + 量词/百分比）")
+            if not any(sep in cap for sep in ("｜", "|")):
+                reasons.append("核心能力缺 `｜` 分隔的能力词")
+            # 工具名附注（v2.40.2 口径放宽 · 判据同 §Capability Mapping 乙案）：
+            # 全节扫描（补 capability-tool-slot「只看首个非空行」的覆盖缺口）+ 04 条目校验。
+            _en_tok = re.compile(r"^[A-Za-z][A-Za-z0-9+#._\- ]*$")
+            _sg_p = base / "04_skill_graph.md"
+            _sg = _sg_p.read_text(encoding="utf-8") if _sg_p.is_file() else ""
+            _slots = 0
+            for _raw in CAP_TOOL_RE.findall(cap):
+                _toks = [x.strip() for x in re.split(r"[/、,，]", _raw) if x.strip()]
+                _en = [x for x in _toks if _en_tok.match(x)]
+                if not _en:
+                    continue                      # 纯中文括号 = 范围枚举 => 不机检
+                _slots += 1
+                if len(_en) > 1:
+                    reasons.append(f"工具附注「{_raw}」含并列多工具（每处仅 1 个）")
+                for _t in _en:
+                    if _sg and _t not in _sg:
+                        reasons.append(f"工具「{_t}」在 04_skill_graph 无独立条目 => 禁附")
+            if _slots > 2:
+                reasons.append(f"工具附注 {_slots} 处（上限 2）")
+            # v2.41.0 技能节数字复述（短语级）——
+            #   技能节把工作经历已给出的**成果指标**再写一遍 = 复述（读者只读一遍就够）。
+            #   判据：技能节 × 工作经历 的成果指标型数字短语**同值**交集非空。
+            #   ⚠️ 只判「≥10 或带 +/%」的成果指标 ⇒ 排除小数字偶合（实测语料零偶合）。
+            _skill_sec = next((s for s in _FINAL_REQUIRED_SECTIONS + _SKILL_SEC_NAMES
+                                if s in h2 and s not in _FINAL_META_SECTIONS
+                                and s not in ("职业定位", "核心能力", "工作经历", "教育背景")), None)
+            if _skill_sec and "工作经历" in h2:
+                _m_skill = re.search(rf"^##\s+{re.escape(_skill_sec)}\s*$([\s\S]*?)(?=^##\s|\Z)",
+                                      text, re.M)
+                _m_work = re.search(r"^##\s+工作经历\s*$([\s\S]*?)(?=^##\s|\Z)", text, re.M)
+                if _m_skill and _m_work:
+                    _sp = set(_skill_number_phrases(_m_skill.group(1)))
+                    _wp = set(_skill_number_phrases(_m_work.group(1)))
+                    _dup = sorted(_sp & _wp)
+                    if _dup:
+                        reasons.append(f"技能节数字复述工作经历：{'、'.join(_dup[:3])}")
+            if reasons:
+                bad.append((jd.name, f.name, "；".join(reasons[:4])))
+    if not bad:
+        return []
+    pairs = " ｜ ".join(f"{j}/{n} → {r}" for j, n, r in bad[:3])
+    return [("P2", "final-shape-contract", "deliverables/02*_final.md",
+             f"{len(bad)} 处投递定稿形态不符（受检：目录前缀 ≥ {FINAL_SHAPE_GATE_FROM}）｜{pairs}"
+             + (" …" if len(bad) > 3 else ""))]
+
+
+def _track_subdomain_findings(base):
+    """P2 track-subdomain-registry：轨内子域清单的**注册完整性**（v2.41.0）。
+
+    判据（构造上零误报 —— 纯注册一致性，不含任何语义判断）：
+      ① 正向：已贴赛道标签（Track ≠ none）的每个快照，必须在
+         `10_career_tracks/README.md`「轨内子域清单」对应赛道行被登记过。
+      ② 反向：清单里登记的快照名，必须存在于 `knowledge/role_snapshots/README.md`
+         总表，且其 Track 与所在行一致。
+      ③ 计数：清单「子域数」列声明值与该行实际列出的子域条目数（①②③…）一致。
+
+    ⚠️ **不含**「Core Skills 重合度」判据 —— 该提案已被实测证伪（见调用处注释）。
+    ⚠️ 缺文件（用户侧尚未建立该段 / 该清单）⇒ skip 不报。
+    """
+    tracks_readme = base / "10_career_tracks" / "README.md"
+    rs_readme = base.parent / "knowledge" / "role_snapshots" / "README.md"
+    if not tracks_readme.is_file() or not rs_readme.is_file():
+        return []
+
+    # ---- 读快照总表 → {code: track} ----
+    snap2track = {}
+    for line in rs_readme.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.split("|")]
+        if len(cells) < 7:
+            continue
+        jd = cells[3].strip("*")
+        if not re.fullmatch(r"\d+", jd):
+            continue
+        m = re.search(r"\[([^\]]+\.md)\]", cells[5])
+        if not m:
+            continue
+        snap2track[m.group(1)[:-3]] = cells[2].strip("` ")
+
+    # ---- 读轨内子域清单 → {track: set(code)} ----
+    text = tracks_readme.read_text(encoding="utf-8")
+    # ⚠️ 段起点必须用**行首 H2** 锚点 —— `text.find("## 轨内子域清单")` 会命中头部
+    #    说明里的**行内引用**（`…新增「轨内子域清单」段…`）⇒ 取到错误位置（实测段长 2983
+    #    而非 8231 ⇒ 表行全丢 ⇒ 18 处假报警）。
+    # ⚠️ 锚点必须是**整行标题**（`^##\s+轨内子域清单` 后面接任意后缀）——
+    #    真实标题带括号后缀（`## 轨内子域清单（Track 内子域 · 拆轨评估触发位 ）`）
+    #    ⇒ 用 `\s*$` 会**静默跳过整段**（检查变成永不触发的死代码 —— 判据 ㊶）。
+    # ⚠️ 另：`^##\s+` 会匹配到 `### ` 内部（`"### "` 含子串 `"## "`）⇒ 段尾必须用
+    #    `^##\s+[^#]` 排除 H3（实测段长 2983 vs 8231）。
+    m_start = re.search(r"^##\s+轨内子域清单", text, re.M)
+    if not m_start:
+        return []
+    i = m_start.start()
+    m_next = re.search(r"^##\s+[^#]", text[i + 3:], re.M)
+    sec = text[i:i + 3 + m_next.start()] if m_next else text[i:]
+    row_re = re.compile(r"^\|\s*`([a-z0-9_]+)`\s*\|(.*)$")
+    code_re = re.compile(r"`([a-z0-9_]+)`")
+    listed = {}
+    declared = {}
+    for line in sec.splitlines():
+        m = row_re.match(line)
+        if not m:
+            continue
+        track, body = m.group(1), m.group(2)
+        cells = [c.strip() for c in line.split("|")]
+        # ⚠️ 快照名**只从「子域清单」列取**（cells[3]）—— 整行扫描会把
+        #    「证据可复用性 / 拆轨信号」列里的**赛道名**（如 `<赛道A>` 行的
+        #    「本月刚由 `<赛道B>` 拆出」）误当快照名 ⇒ 假报警。
+        # ⚠️ 保留**全部**登记名（不按总表过滤）—— 否则「清单登记了总表没有的名字」
+        #    这一类反向问题会被过滤掉 ⇒ 检查形同虚设（实测漏报 1 类）。
+        listed[track] = set(code_re.findall(cells[3])) if len(cells) > 3 else set()
+        declared[track] = cells[2].replace("*", "")
+
+    problems = []
+    # ① 正向：已分类快照必须登记
+    for code, track in sorted(snap2track.items()):
+        if track == "none":
+            continue                        # none 组归「新赛道候选」表
+        if code not in listed.get(track, set()):
+            problems.append(f"快照 `{code}`（{track}）未登记在轨内子域清单")
+    # ② 反向：清单登记 vs 总表
+    for track, codes in sorted(listed.items()):
+        for c in sorted(codes):
+            actual = snap2track.get(c)
+            if actual is None:
+                problems.append(f"清单 `{track}` 登记了 `{c}`，但快照总表无此条")
+            elif actual != track:
+                problems.append(f"清单 `{track}` 登记了 `{c}`，但总表 Track 为 `{actual}`")
+    # ③ 计数：声明子域数 vs 实际条目数
+    for track, decl in sorted(declared.items()):
+        if not re.fullmatch(r"\d+", decl):
+            continue                        # 「3 线 / 6 快照」这类复合值 ⇒ 不判
+        body_line = next((ln for ln in sec.splitlines()
+                          if ln.startswith(f"| `{track}` |")), "")
+        actual = len(re.findall(r"[①②③④⑤⑥⑦⑧⑨⑩]", body_line))
+        if actual and int(decl) != actual:
+            problems.append(f"清单 `{track}` 声明子域数 {decl}，实际列出 {actual} 个")
+
+    if not problems:
+        return []
+    return [("P2", "track-subdomain-registry", "10_career_tracks/README.md",
+             f"轨内子域清单注册不完整（{len(problems)} 处）｜"
+             + "；".join(problems[:4]) + (" …" if len(problems) > 4 else ""))]
+
+
+def _theme_contrast_findings(base):
+    """P2 theme-contrast：选定配色是否满足可读性门禁。
+
+    受检 = `resume-outputs/*/deliverables/_render_meta.json` 的 `theme` 字段
+    （v2.40.2 新增 · 由 `--theme-hex` / `--theme-preset` 渲染时落盘）。
+    **无 `theme` 字段的历史包一律跳过**（不判红）—— 门禁只对「显式选过配色」的包生效。
+
+    ⚠️ 对比度公式是标准 WCAG，与 `export_resume.py` 的实现**刻意各写一份**
+    （两个脚本互 import 会造成耦合）；**改阈值必须两处同改**。
+    """
+    def _hex2rgb(h):
+        h = str(h).strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        try:
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+        except Exception:
+            return None
+
+    def _lum(rgb):
+        def f(c):
+            c /= 255
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        r, g, b = (f(x) for x in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    def _ct(c1, c2):
+        la, lb = _lum(c1), _lum(c2)
+        hi, lo = max(la, lb), min(la, lb)
+        return round((hi + 0.05) / (lo + 0.05), 2)
+
+    white = (255, 255, 255)
+    # (调色板变量, 对比对象, 阈值, 标签)  —— 对比对象为 None ⇒ 白字 on 该变量
+    gates = [
+        ("--text", white, 7.0, "正文 on 白底"),
+        ("--accent", white, 4.5, "强调色 on 白底"),
+        ("--shape-top-color", None, 7.0, "白字 on 顶层梯形"),
+        ("--shape-base-color", None, 4.5, "白字 on 底层梯形"),
+    ]
+    out = []
+    root = base.parent
+    for rm in sorted(root.glob("resume-outputs/*/deliverables/_render_meta.json")):
+        try:
+            data = json.loads(rm.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        th = data.get("theme")
+        if not isinstance(th, dict):
+            continue                                   # 历史包 / 未选配色 ⇒ 跳过
+        pal = th.get("palette") or {}
+        viol = []
+        for var, other, thr, label in gates:
+            rgb = _hex2rgb(pal.get(var, ""))
+            if rgb is None:
+                continue
+            val = _ct(rgb, other) if other else _ct(white, rgb)
+            if val < thr:
+                viol.append(f"{label} {val} < {thr}")
+        acc = _hex2rgb(pal.get("--accent", ""))
+        if acc is not None:
+            gv = _ct(acc, white)
+            if gv < 3.0:
+                viol.append(f"灰度可辨（强调色 vs 纸白） {gv} < 3.0")
+        if viol:
+            try:
+                rel = rm.relative_to(root)
+            except Exception:
+                rel = rm
+            out.append(("P2", "theme-contrast", str(rel),
+                        f"{len(viol)} 项可读性未达标｜{'；'.join(viol[:4])}"))
+    return out
+
+
 def validate(career_dna_dir: str = "./career-dna"):
     base = Path(career_dna_dir).resolve()
     findings = []  # (level, code, name, message)
@@ -1710,6 +2012,18 @@ def validate(career_dna_dir: str = "./career-dna"):
                 )
             )
 
+    # ---- P2: 轨内子域清单 · 注册完整性（v2.41.0） ----
+    # 原提案 = 「同 track 内快照的 Core Skills 重合度低于阈值 ⇒ 提示复核拆轨」。
+    # ⚠️ **该提案已被实测证伪**：中文 Core Skills 用空格分词无意义；
+    #    改用中文字符 bigram 后，**所有**赛道（含已判「不拆 · 证据可复用性高」的赛道）
+    #    两两包含度一律偏低 ⇒ 该规则在任何阈值下都会**全量误报**。
+    # ⇒ 改用**注册完整性**判据（构造上零误报）：已贴赛道标签的快照**必须**在
+    #    `10_career_tracks/README.md`「轨内子域清单」对应赛道行登记过；
+    #    反向亦查（清单登记了但总表没有 / 赛道不符）。
+    #    这条真正补的是原始缺口：「已分类项永不复查」—— 新快照贴标签后若忘了
+    #    回写清单 ⇒ 机械报出，而不是静默腐烂。
+    findings.extend(_track_subdomain_findings(base))
+
     # ---- P2: 07 Career Identity 层契约（层完整性 / Layer 2 非空 / 字段取值 / TC 编号） ----
     identity_path = base / "07_career_identity.md"
     if identity_path.is_file():
@@ -2230,6 +2544,12 @@ def validate(career_dna_dir: str = "./career-dna"):
                 f" —— 受检 = 目录名前缀 ≥ {RESUME_OUTPUT_GATE_FROM} 的实例"
                 "（更早为旧版式 / 旧命名代际，豁免；豁免面只允许收缩）"
             ))
+
+    # ---- P2: 投递定稿形态契约（v2.40.2 · final-shape-contract） ----
+    findings.extend(_final_shape_findings(base))
+
+    # ---- P2: 选定配色的可读性门禁（v2.40.2 · theme-contrast） ----
+    findings.extend(_theme_contrast_findings(base))
 
     # ---- 输出 ----
     order = {"P0": 0, "P1": 1, "P2": 2}

@@ -21,8 +21,14 @@
 
 用法
 ----
-    python3 check_pdf_kinsoku.py <pdf> [<pdf> ...]
+    python3 check_pdf_kinsoku.py <pdf> [<pdf> ...] [--show-text]
 退出码：0 = 全部 0 命中；1 = 有命中（须文本层规避：改写该处词序使标点不落行首）；2 = 参数缺失。
+
+**隐私分流（v2.41.2 · 默认脱敏）**
+----
+命中位置**默认只报「页码 + 厘米坐标」**，不打印该行原文 —— 投递件 PDF 含真实 PII，
+一旦把行原文打进对话/日志，等于把简历正文外泄给推理侧（事故复盘）。
+需要看原文定位时**显式**加 `--show-text`，且**只应在匿名渲染件上使用**。
 """
 import re
 import sys
@@ -40,34 +46,49 @@ FP_WATERMARK = re.compile(r"仅[供为]招聘评估使用")     # 平铺水印�
 
 
 def scan(path: str):
-    """→ [(页码, 行首标点行原文截断)]。"""
+    """→ [(页码, bbox, 行原文)]。原文**仅留在内存**，是否打印由 `--show-text` 决定。"""
     doc = pymupdf.open(path)
     hits = []
     for pno, page in enumerate(doc, 1):
-        for block in page.get_text("blocks"):
-            for line in block[4].splitlines():
-                s = line.strip()
+        for block in page.get_text("dict")["blocks"]:
+            if block.get("type") != 0:               # 0 = 文字块
+                continue
+            for line in block["lines"]:
+                s = "".join(sp["text"] for sp in line["spans"]).strip()
                 if not s:
                     continue
                 if FP_DOTS.match(s) or FP_WATERMARK.search(s):
                     continue                          # 已知假阳性
                 if s[0] in BANNED_LEAD:
-                    hits.append((pno, s[:70]))
+                    hits.append((pno, line["bbox"], s))
     return hits
 
 
+def _loc(bbox) -> str:
+    """bbox → 「x=…cm y=…cm」（PDF 点为 1/72 英寸；1cm = 28.35pt）。"""
+    x0, y0 = bbox[0], bbox[1]
+    return f"x={x0 / 28.35:.2f}cm y={y0 / 28.35:.2f}cm"
+
+
 def main(argv):
-    if len(argv) < 2:
+    show_text = "--show-text" in argv
+    paths = [a for a in argv[1:] if not a.startswith("-")]
+    if not paths:
         sys.stderr.write(__doc__)
         return 2
     total = 0
-    for p in argv[1:]:
+    for p in paths:
         hits = scan(p)
         total += len(hits)
         print(f"[{'ok ' if not hits else 'HIT'}] {p} :: 行首标点 {len(hits)} 处")
-        for pno, s in hits:
-            print(f"        p{pno}: {s}")
+        for pno, bbox, s in hits:
+            if show_text:
+                print(f"        p{pno}: {_loc(bbox)} | {s[:70]}")
+            else:
+                print(f"        p{pno}: {_loc(bbox)}")
     print(f"\n合计 {total} 处")
+    if total and not show_text:
+        print("（默认不输出原文；定位用 --show-text，且只对匿名渲染件使用）")
     return 1 if total else 0
 
 

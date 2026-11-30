@@ -106,7 +106,8 @@
     padding: var(--header-pad-top) var(--header-pad-right) var(--header-pad-bottom) var(--header-pad-left);
     margin-bottom: 16px;
   }
-  .header-left { flex: 1; padding-right: 12px; }
+  /* v2.41.1：姓名行改 flex —— 姓名靠左、求职意向靠右（与照片左缘对齐），信息网格独占下一行 */
+  .header-left { flex: 1; padding-right: 12px; display: flex; flex-wrap: wrap; align-items: baseline; }
   .name {
     font-size: var(--title-size);
     font-weight: 700;
@@ -116,10 +117,14 @@
   .intent {
     font-size: var(--intent-size);
     color: var(--header-text-color);
-    margin-left: 16px;
+    margin-left: auto;      /* ★ 右推到底：与姓名同行、贴信息区右缘 */
+    padding-left: 16px;     /* 与姓名的最小安全间距 */
     font-weight: 400;
+    text-align: right;
+    white-space: nowrap;    /* ★ 强制单行：过长请精简岗位名称，不折行 */
   }
   .contact {
+    flex: 0 0 100%;         /* ★ 独占一整行 */
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: var(--info-line-gap) 24px;
